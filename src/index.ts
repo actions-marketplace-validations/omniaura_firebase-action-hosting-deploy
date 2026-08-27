@@ -33,6 +33,7 @@ import {
 } from "./deploy";
 import { getChannelId } from "./getChannelId";
 import { getFirebaseTools } from "./installFirebaseTools";
+import { getPinnedNode } from "./setupNode";
 import {
   getURLsMarkdownFromChannelDeployResult,
   postChannelSuccessComment,
@@ -53,6 +54,7 @@ const target = getInput("target");
 const firebaseToolsVersion = getInput("firebaseToolsVersion");
 const disableComment = getInput("disableComment");
 const force = getInput("force") === "true";
+const nodeVersion = getInput("nodeVersion");
 
 async function run() {
   const isPullRequest = !!context.payload.pull_request;
@@ -84,7 +86,11 @@ async function run() {
     endGroup();
 
     startGroup("Installing Firebase CLI");
-    await getFirebaseTools(firebaseToolsVersion);
+    const firebaseBin = await getFirebaseTools(firebaseToolsVersion);
+    endGroup();
+
+    startGroup("Setting up pinned Node.js runtime");
+    const nodeBin = await getPinnedNode(nodeVersion);
     endGroup();
 
     startGroup("Setting up CLI credentials");
@@ -101,6 +107,8 @@ async function run() {
         target,
         firebaseToolsVersion,
         force,
+        firebaseBin,
+        nodeBin,
       });
       if (deployment.status === "error") {
         throw Error((deployment as ErrorResult).error);
@@ -130,6 +138,8 @@ async function run() {
       target,
       firebaseToolsVersion,
       force,
+      firebaseBin,
+      nodeBin,
     });
 
     if (deployment.status === "error") {
@@ -176,4 +186,20 @@ async function run() {
   }
 }
 
-run();
+// This action's own process runs on the runner's system Node (via `using:
+// node24` in action.yml) — which we can't pin, unlike the Node used to invoke
+// firebase-tools. On Node versions carrying the keep-alive regression
+// (nodejs/node#63989), an idle keep-alive socket left in octokit's undici
+// connection pool throws ERR_STREAM_PREMATURE_CLOSE during process teardown.
+// That fires *after* run()'s awaited work has already settled (deploy +
+// comment + check update all succeeded), so it bypasses the try/catch above and
+// crashes an otherwise-green run with exit code 1 and no captured output.
+// Exit explicitly once our work has settled so a deferred socket close can't
+// flip the result.
+run()
+  .catch((error) => {
+    setFailed(error instanceof Error ? error.message : String(error));
+  })
+  .finally(() => {
+    process.exit(process.exitCode ?? 0);
+  });

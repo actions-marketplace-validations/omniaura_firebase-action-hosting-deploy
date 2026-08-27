@@ -23,6 +23,135 @@ import * as os from "os";
 
 const TOOL_NAME = "firebase-tools";
 
+function isSelfHostedRunner(): boolean {
+  return process.env.RUNNER_ENVIRONMENT === "self-hosted";
+}
+
+async function getPreinstalledFirebaseVersion(): Promise<string | undefined> {
+  let output = "";
+
+  try {
+    await exec("firebase", ["--version"], {
+      listeners: {
+        stdout: (data: Buffer) => {
+          output += data.toString();
+        },
+      },
+      silent: true,
+    });
+  } catch {
+    return undefined;
+  }
+
+  const version = output.trim();
+  return version.length > 0 ? version : undefined;
+}
+
+/**
+ * Resolves the firebase-tools JS entrypoint (e.g. `lib/bin/firebase.js`) from a
+ * package directory by reading its `package.json` `bin` field. This entrypoint
+ * is run directly with the action's own Node runtime (see deploy.ts), so it must
+ * be the underlying script rather than the `firebase` binary on PATH — whose
+ * shebang can pin it to a system Node carrying the keep-alive regression.
+ *
+ * Returns undefined if the entrypoint can't be located.
+ */
+function resolveEntrypoint(packageDir: string): string | undefined {
+  try {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.join(packageDir, "package.json"), "utf8")
+    );
+    const bin = pkg.bin;
+    const relative = typeof bin === "string" ? bin : bin?.firebase;
+    if (!relative) {
+      return undefined;
+    }
+    const entrypoint = path.join(packageDir, relative);
+    return fs.existsSync(entrypoint) ? entrypoint : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Follows the `firebase` binary on PATH to its underlying JS file. npm installs
+ * a global package's bin as a symlink to the package's bin script, so resolving
+ * the real path of `firebase` yields `.../firebase-tools/lib/bin/firebase.js`
+ * directly — independent of npm's configured global prefix (which `npm root -g`
+ * can report incorrectly when Node is managed by a version manager). Returns
+ * undefined if `firebase` isn't on PATH or doesn't resolve to a JS file (e.g.
+ * the standalone, self-contained CLI binary, which we can't run via `node`).
+ */
+async function resolveFirebaseBinaryEntrypoint(): Promise<string | undefined> {
+  let output = "";
+
+  try {
+    await exec(process.platform === "win32" ? "where" : "which", ["firebase"], {
+      listeners: {
+        stdout: (data: Buffer) => {
+          output += data.toString();
+        },
+      },
+      silent: true,
+    });
+  } catch {
+    return undefined;
+  }
+
+  // `where` (Windows) can list multiple matches (e.g. a .cmd shim before the
+  // real script); check each candidate for one that resolves to a JS file.
+  const candidates = output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      const realPath = fs.realpathSync(candidate);
+      if (realPath.endsWith(".js") && fs.existsSync(realPath)) {
+        return realPath;
+      }
+    } catch {
+      // Unresolvable candidate; try the next one.
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Locates the entrypoint of a globally-installed (preinstalled) firebase-tools,
+ * preferring the actual `firebase` binary on PATH and falling back to npm's
+ * reported global node_modules root.
+ */
+async function resolvePreinstalledEntrypoint(): Promise<string | undefined> {
+  const fromBinary = await resolveFirebaseBinaryEntrypoint();
+  if (fromBinary) {
+    return fromBinary;
+  }
+
+  let output = "";
+  try {
+    await exec("npm", ["root", "-g"], {
+      listeners: {
+        stdout: (data: Buffer) => {
+          output += data.toString();
+        },
+      },
+      silent: true,
+    });
+  } catch {
+    return undefined;
+  }
+
+  const globalRoot = output.trim();
+  if (!globalRoot) {
+    return undefined;
+  }
+
+  return resolveEntrypoint(path.join(globalRoot, TOOL_NAME));
+}
+
 /**
  * Resolves 'latest' version to actual version number from npm registry
  */
@@ -80,11 +209,50 @@ async function installFirebaseTools(
 
 /**
  * Gets or installs firebase-tools with caching.
- * Returns the path to the firebase binary directory.
+ *
+ * Returns the path to the firebase-tools JS entrypoint (e.g.
+ * `.../firebase-tools/lib/bin/firebase.js`), which the deploy step runs with a
+ * pinned Node interpreter. If a preinstalled entrypoint can't be resolved it
+ * falls back to a managed install; if that entrypoint can't be resolved either
+ * it throws, rather than silently letting the deploy step fall back to the
+ * regressed `firebase` binary on PATH (which would defeat the mitigation).
  */
 export async function getFirebaseTools(
   version: string = "latest"
 ): Promise<string> {
+  const preinstalledVersion = await getPreinstalledFirebaseVersion();
+  if (preinstalledVersion) {
+    core.info(
+      `Found preinstalled firebase-tools@${preinstalledVersion} on PATH`
+    );
+    if (
+      isSelfHostedRunner() &&
+      (version === "latest" || version === preinstalledVersion)
+    ) {
+      core.info(
+        `Using preinstalled firebase-tools@${preinstalledVersion} on self-hosted runner; skipping cache and installation`
+      );
+      const entrypoint = await resolvePreinstalledEntrypoint();
+      if (entrypoint) {
+        core.info(`Resolved firebase-tools entrypoint: ${entrypoint}`);
+        return entrypoint;
+      }
+      core.warning(
+        "Could not resolve the preinstalled firebase-tools entrypoint; falling back to a managed firebase-tools install"
+      );
+    }
+
+    if (
+      isSelfHostedRunner() &&
+      version !== "latest" &&
+      version !== preinstalledVersion
+    ) {
+      core.info(
+        `Requested firebase-tools version ${version} differs from preinstalled ${preinstalledVersion}; falling back to managed install`
+      );
+    }
+  }
+
   // Resolve 'latest' to actual version for caching
   const resolvedVersion = await resolveVersion(version);
   core.info(`Firebase tools version: ${resolvedVersion}`);
@@ -124,9 +292,19 @@ export async function getFirebaseTools(
     }
   }
 
-  // Add to PATH
+  // Add to PATH for any tooling that still expects the firebase binary there.
   core.addPath(binPath);
   core.info(`Added ${binPath} to PATH`);
 
-  return binPath;
+  const entrypoint = resolveEntrypoint(
+    path.join(installDir, "node_modules", TOOL_NAME)
+  );
+  if (!entrypoint) {
+    throw new Error(
+      "Could not resolve the installed firebase-tools entrypoint from its package.json"
+    );
+  }
+
+  core.info(`Resolved firebase-tools entrypoint: ${entrypoint}`);
+  return entrypoint;
 }
